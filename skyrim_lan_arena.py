@@ -32,6 +32,7 @@ def create_initial_state():
         "round": 1,
         "turn_index": 0,
         "phase": "lobby",  # "lobby", "combat", "gameover"
+        "game_mode": "pve",
         "winner": None,
         "combatants": [],
         "log": ["Welcome to the Dungeon LAN Arena! Host can start once 1-4 players join."],
@@ -89,42 +90,53 @@ class GameEngine:
             items.append(new_combatant(cid, "{} (P{})".format(pname, idx), is_player=True))
         self.state["combatants"] = items
 
-    def start_game(self):
+    def start_game(self, mode="pve"):
         with self.lock:
             if not self.player_slots:
                 return False, "At least 1 player must join first."
+            if mode not in ("pve", "ffa"):
+                return False, "Unknown game mode."
+            if mode == "ffa" and len(self.player_slots) < 2:
+                return False, "Free-for-All needs at least 2 players."
+
             combatants = []
             for idx, (cid, pname) in enumerate(self.player_slots.items(), start=1):
                 combatants.append(new_combatant(cid, "{} (P{})".format(pname, idx), is_player=True))
 
-            num_players = len(combatants)
-            num_enemies = max(2, min(4, num_players + 1))
-            enemy_names = ["Draugr Thrall", "Cave Troll", "Cultist Acolyte", "Stone Gargoyle"]
-            for i in range(num_enemies):
-                ename = enemy_names[i % len(enemy_names)]
-                if i >= len(enemy_names):
-                    ename = "{} {}".format(ename, i + 1)
-                enemy = new_combatant("enemy_{}".format(i + 1), ename, is_player=False)
-                enemy["hp"] = 85 + (num_players - 1) * 15
-                enemy["max_hp"] = enemy["hp"]
-                enemy["stamina"] = 50
-                enemy["max_stamina"] = 50
-                enemy["magicka"] = 50
-                enemy["max_magicka"] = 50
-                combatants.append(enemy)
+            if mode == "pve":
+                num_players = len(combatants)
+                num_enemies = max(2, min(4, num_players + 1))
+                enemy_names = ["Draugr Thrall", "Cave Troll", "Cultist Acolyte", "Stone Gargoyle"]
+                for i in range(num_enemies):
+                    ename = enemy_names[i % len(enemy_names)]
+                    if i >= len(enemy_names):
+                        ename = "{} {}".format(ename, i + 1)
+                    enemy = new_combatant("enemy_{}".format(i + 1), ename, is_player=False)
+                    enemy["hp"] = 85 + (num_players - 1) * 15
+                    enemy["max_hp"] = enemy["hp"]
+                    enemy["stamina"] = 50
+                    enemy["max_stamina"] = 50
+                    enemy["magicka"] = 50
+                    enemy["max_magicka"] = 50
+                    combatants.append(enemy)
 
             random.shuffle(combatants)
             self.state = {
                 "round": 1,
                 "turn_index": 0,
                 "phase": "combat",
+                "game_mode": mode,
                 "winner": None,
                 "combatants": combatants,
                 "log": [
-                    "=== Round 1 Begins! Skyrim stamina rule active: Block or Pass to recover stamina. ==="
+                    "=== Round 1 Begins! {} ===".format(
+                        "Free-for-All! Last player standing wins." if mode == "ffa"
+                        else "Defeat the dungeon monsters!"
+                    )
                 ],
             }
-            self._run_enemy_turns_if_needed()
+            if mode == "pve":
+                self._run_enemy_turns_if_needed()
             return True, "Combat started."
 
     def current_actor(self):
@@ -149,7 +161,7 @@ class GameEngine:
                 return False, msg
 
             self._advance_or_check_end()
-            if self.state["phase"] == "combat":
+            if self.state["phase"] == "combat" and self.state["game_mode"] == "pve":
                 self._run_enemy_turns_if_needed()
             return True, msg
 
@@ -162,21 +174,32 @@ class GameEngine:
     def _pick_default_target(self, actor, want_ally=False):
         alive = [c for c in self.state["combatants"] if c["alive"]]
         if want_ally:
-            allies = [c for c in alive if c["is_player"] == actor["is_player"]]
+            allies = [
+                c for c in alive
+                if c["is_player"] == actor["is_player"]
+                and (self.state["game_mode"] != "ffa" or c["id"] == actor["id"])
+            ]
             return allies[0] if allies else actor
-        enemies = [c for c in alive if c["is_player"] != actor["is_player"]]
+        if self.state["game_mode"] == "ffa":
+            enemies = [c for c in alive if c["is_player"] and c["id"] != actor["id"]]
+        else:
+            enemies = [c for c in alive if c["is_player"] != actor["is_player"]]
         return random.choice(enemies) if enemies else None
+
+    def _is_valid_opponent(self, actor, target):
+        if not target or not target["alive"] or target["id"] == actor["id"]:
+            return False
+        if self.state["game_mode"] == "ffa":
+            return actor["is_player"] and target["is_player"]
+        return target["is_player"] != actor["is_player"]
 
     def _apply_damage(self, attacker, defender, raw_damage, label):
         if defender["blocking"]:
-            # Blocking cuts physical damage and drains a bit of stamina instead of full HP
-            reduced = max(2, int(round(raw_damage * 0.30)))
-            stam_drain = max(5, int(round(raw_damage * 0.35)))
-            defender["stamina"] = max(0, defender["stamina"] - stam_drain)
+            reduced = max(1, int(round(raw_damage * 0.50)))
             defender["hp"] = max(0, defender["hp"] - reduced)
             self.add_log(
-                "{} uses {} on {} — BLOCKED! {} takes {} dmg and loses {} stamina.".format(
-                    attacker["name"], label, defender["name"], defender["name"], reduced, stam_drain
+                "{} uses {} on {} — BLOCKED! {} takes {} damage (halved).".format(
+                    attacker["name"], label, defender["name"], defender["name"], reduced
                 )
             )
         else:
@@ -208,22 +231,24 @@ class GameEngine:
             return True, "Passed turn."
 
         if action_type == "block":
-            gain = 18
+            stamina_gain = 30
+            magicka_gain = 20
             actor["blocking"] = True
-            actor["stamina"] = min(actor["max_stamina"], actor["stamina"] + gain)
+            actor["stamina"] = min(actor["max_stamina"], actor["stamina"] + stamina_gain)
+            actor["magicka"] = min(actor["max_magicka"], actor["magicka"] + magicka_gain)
             self.add_log(
-                "{} raises a guard and braces (+{} Stamina, blocking incoming strikes).".format(
-                    actor["name"], gain
+                "{} raises a guard (+{} Stamina, +{} Magicka; incoming damage is halved).".format(
+                    actor["name"], stamina_gain, magicka_gain
                 )
             )
             return True, "Blocking."
 
         if action_type == "attack":
-            stam_cost = 12
+            stam_cost = 20
             if actor["stamina"] < stam_cost:
                 return False, "Not enough Stamina for Attack (need {}). Block or Pass to recover.".format(stam_cost)
             target = self._find_combatant(target_id) if target_id else None
-            if not target or not target["alive"] or target["is_player"] == actor["is_player"]:
+            if not self._is_valid_opponent(actor, target):
                 target = self._pick_default_target(actor, want_ally=False)
             if not target:
                 return False, "No valid target."
@@ -233,11 +258,11 @@ class GameEngine:
             return True, "Attacked."
 
         if action_type == "heavy":
-            stam_cost = 26
+            stam_cost = 40
             if actor["stamina"] < stam_cost:
                 return False, "Not enough Stamina for Heavy Attack (need {}). Block or Pass to recover.".format(stam_cost)
             target = self._find_combatant(target_id) if target_id else None
-            if not target or not target["alive"] or target["is_player"] == actor["is_player"]:
+            if not self._is_valid_opponent(actor, target):
                 target = self._pick_default_target(actor, want_ally=False)
             if not target:
                 return False, "No valid target."
@@ -253,22 +278,13 @@ class GameEngine:
                 if actor["magicka"] < mana_cost:
                     return False, "Not enough Magicka for Flame Bolt (need {}).".format(mana_cost)
                 target = self._find_combatant(target_id) if target_id else None
-                if not target or not target["alive"] or target["is_player"] == actor["is_player"]:
+                if not self._is_valid_opponent(actor, target):
                     target = self._pick_default_target(actor, want_ally=False)
                 if not target:
                     return False, "No valid target."
                 actor["magicka"] -= mana_cost
                 dmg = random.randint(20, 30)
-                target["hp"] = max(0, target["hp"] - dmg)
-                self.add_log(
-                    "{} casts Flame Bolt at {} for {} magic damage!".format(
-                        actor["name"], target["name"], dmg
-                    )
-                )
-                if target["hp"] <= 0 and target["alive"]:
-                    target["alive"] = False
-                    target["blocking"] = False
-                    self.add_log("*** {} has fallen! ***".format(target["name"]))
+                self._apply_damage(actor, target, dmg, "Flame Bolt")
                 return True, "Cast Flame Bolt."
 
             if sp == "heal":
@@ -276,7 +292,12 @@ class GameEngine:
                 if actor["magicka"] < mana_cost:
                     return False, "Not enough Magicka for Ward Heal (need {}).".format(mana_cost)
                 target = self._find_combatant(target_id) if target_id else None
-                if not target or not target["alive"] or target["is_player"] != actor["is_player"]:
+                valid_heal_target = (
+                    target and target["alive"]
+                    and target["is_player"] == actor["is_player"]
+                    and (self.state["game_mode"] != "ffa" or target["id"] == actor["id"])
+                )
+                if not valid_heal_target:
                     target = actor
                 actor["magicka"] -= mana_cost
                 heal_amt = random.randint(22, 32)
@@ -308,17 +329,28 @@ class GameEngine:
         players_alive = any(c["alive"] and c["is_player"] for c in self.state["combatants"])
         enemies_alive = any(c["alive"] and not c["is_player"] for c in self.state["combatants"])
 
-        if not enemies_alive:
-            self.state["phase"] = "gameover"
-            self.state["winner"] = "Party Victory!"
-            self.add_log("=== VICTORY! All dungeon monsters have been defeated! ===")
-            return
+        if self.state["game_mode"] == "ffa":
+            living_players = [c for c in self.state["combatants"] if c["alive"] and c["is_player"]]
+            if len(living_players) <= 1:
+                self.state["phase"] = "gameover"
+                self.state["winner"] = (
+                    "{} wins!".format(living_players[0]["name"]) if living_players
+                    else "No winner."
+                )
+                self.add_log("=== {} ===".format(self.state["winner"]))
+                return
+        else:
+            if not enemies_alive:
+                self.state["phase"] = "gameover"
+                self.state["winner"] = "Party Victory!"
+                self.add_log("=== VICTORY! All dungeon monsters have been defeated! ===")
+                return
 
-        if not players_alive:
-            self.state["phase"] = "gameover"
-            self.state["winner"] = "Dungeon Monsters Win!"
-            self.add_log("=== DEFEAT! The entire party has fallen. ===")
-            return
+            if not players_alive:
+                self.state["phase"] = "gameover"
+                self.state["winner"] = "Dungeon Monsters Win!"
+                self.add_log("=== DEFEAT! The entire party has fallen. ===")
+                return
 
         total = len(self.state["combatants"])
         for _ in range(total):
@@ -342,10 +374,10 @@ class GameEngine:
                 break
 
             actor["blocking"] = False
-            if actor["stamina"] < 12:
+            if actor["stamina"] < 20:
                 choice = random.choice(["pass", "block"])
                 self._apply_action(actor, choice)
-            elif actor["stamina"] >= 26 and random.random() < 0.35:
+            elif actor["stamina"] >= 40 and random.random() < 0.35:
                 self._apply_action(actor, "heavy")
             elif actor["magicka"] >= 18 and random.random() < 0.25:
                 self._apply_action(actor, "spell", spell_name="flame")
@@ -360,6 +392,7 @@ class GameEngine:
             return {
                 "round": self.state["round"],
                 "phase": self.state["phase"],
+                "game_mode": self.state["game_mode"],
                 "winner": self.state["winner"],
                 "current_turn_id": actor["id"] if actor else None,
                 "combatants": list(self.state["combatants"]),
@@ -553,7 +586,7 @@ class DnDLanApp:
     def __init__(self, root):
         self.root = root
         self.root.title("D&D LAN Arena (Python 3.7)")
-        self.root.geometry("920x640")
+        self.root.geometry("1050x640")
 
         self.mode = None  # "host" or "client"
         self.client_id = None
@@ -591,16 +624,22 @@ class DnDLanApp:
         self.join_btn.grid(row=0, column=7, padx=4)
 
         self.start_btn = tk.Button(top, text="Start Combat", state=tk.DISABLED, command=self.on_start_game)
-        self.start_btn.grid(row=0, column=8, padx=4)
+        tk.Label(top, text="Mode:").grid(row=0, column=8, padx=(8, 2))
+        self.game_mode_var = tk.StringVar(value="Dungeon Co-op")
+        self.game_mode_menu = tk.OptionMenu(
+            top, self.game_mode_var, "Dungeon Co-op", "Free-for-All"
+        )
+        self.game_mode_menu.grid(row=0, column=9, padx=4)
+        self.start_btn.grid(row=0, column=10, padx=4)
 
         self.status_var = tk.StringVar(value="Not connected.")
-        tk.Label(top, textvariable=self.status_var, fg="#1f4e78").grid(row=1, column=0, columnspan=9, sticky="w", pady=(4, 0))
+        tk.Label(top, textvariable=self.status_var, fg="#1f4e78").grid(row=1, column=0, columnspan=11, sticky="w", pady=(4, 0))
 
     def _build_main_area(self):
         mid = tk.Frame(self.root)
         mid.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
 
-        left = tk.LabelFrame(mid, text="Combatants (Click an Enemy/Ally to Target)", padx=8, pady=6)
+        left = tk.LabelFrame(mid, text="Combatants (Click a Target)", padx=8, pady=6)
         left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 6))
 
         self.combatants_box = tk.Listbox(left, font=("Consolas", 10), height=14)
@@ -617,16 +656,16 @@ class DnDLanApp:
         self.log_box.pack(fill=tk.BOTH, expand=True)
 
     def _build_action_bar(self):
-        bot = tk.LabelFrame(self.root, text="Actions (Skyrim Stamina: Block or Pass to Recover Stamina)", padx=8, pady=6)
+        bot = tk.LabelFrame(self.root, text="Actions", padx=8, pady=6)
         bot.pack(fill=tk.X, padx=10, pady=(4, 10))
 
-        self.btn_attack = tk.Button(bot, text="Attack (-12 Stam)", command=lambda: self.send_action("attack"))
+        self.btn_attack = tk.Button(bot, text="Light Attack (-20 Stam)", command=lambda: self.send_action("attack"))
         self.btn_attack.grid(row=0, column=0, padx=4, pady=2)
 
-        self.btn_heavy = tk.Button(bot, text="Heavy Attack (-26 Stam)", command=lambda: self.send_action("heavy"))
+        self.btn_heavy = tk.Button(bot, text="Heavy Attack (-40 Stam)", command=lambda: self.send_action("heavy"))
         self.btn_heavy.grid(row=0, column=1, padx=4, pady=2)
 
-        self.btn_block = tk.Button(bot, text="Block (+18 Stam)", command=lambda: self.send_action("block"))
+        self.btn_block = tk.Button(bot, text="Block (+30 Stam, +20 Magicka; half damage)", command=lambda: self.send_action("block"))
         self.btn_block.grid(row=0, column=2, padx=4, pady=2)
 
         self.btn_pass = tk.Button(bot, text="Pass Turn (+22 Stam)", command=lambda: self.send_action("pass"))
@@ -658,6 +697,7 @@ class DnDLanApp:
         state = tk.NORMAL if enabled else tk.DISABLED
         self.host_btn.config(state=state)
         self.join_btn.config(state=state)
+        self.game_mode_menu.config(state=state)
 
     def on_host(self):
         ip = self.ip_var.get().strip() or "0.0.0.0"
@@ -719,7 +759,8 @@ class DnDLanApp:
 
     def on_start_game(self):
         if self.mode == "host" and self.engine and self.host_server:
-            ok, msg = self.engine.start_game()
+            game_mode = "ffa" if self.game_mode_var.get() == "Free-for-All" else "pve"
+            ok, msg = self.engine.start_game(game_mode)
             if not ok:
                 messagebox.showwarning("Cannot Start", msg)
                 return
@@ -791,11 +832,17 @@ class DnDLanApp:
         self._set_actions_enabled(is_my_turn)
 
         if phase == "lobby":
-            self.status_var.set("Lobby: {}/{} players joined. Host clicks 'Start Combat'.".format(len(combatants), MAX_PLAYERS))
+            mode_label = "Free-for-All" if state.get("game_mode") == "ffa" else "Dungeon Co-op"
+            self.status_var.set("Lobby: {}/{} players | {} | Host clicks 'Start Combat'.".format(
+                len(combatants), MAX_PLAYERS, mode_label
+            ))
         elif phase == "combat":
             actor_name = next((c["name"] for c in combatants if c["id"] == cur_id), "Unknown")
             turn_hint = "YOUR TURN!" if is_my_turn else "Waiting for {}".format(actor_name)
-            self.status_var.set("Round {} | {} | Target: {}".format(rnd, turn_hint, self.selected_target_id or "Auto"))
+            mode_label = "FFA" if state.get("game_mode") == "ffa" else "Dungeon Co-op"
+            self.status_var.set("Round {} | {} | {} | Target: {}".format(
+                rnd, turn_hint, mode_label, self.selected_target_id or "Auto"
+            ))
         elif phase == "gameover":
             self._set_actions_enabled(False)
             self.status_var.set("Game Over: {}".format(state.get("winner", "")))

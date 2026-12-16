@@ -84,6 +84,88 @@ class GameModeTests(unittest.TestCase):
         self.assertEqual(engine.state["game_mode"], "pve")
         self.assertTrue(any(not c["is_player"] for c in engine.state["combatants"]))
 
+    def test_selected_class_sets_combat_stats(self):
+        engine = arena.GameEngine()
+        ok, message = engine.register_player("mage", "Mage", "Arcanist")
+        self.assertTrue(ok, message)
+        combatant = engine.state["combatants"][0]
+        self.assertEqual(combatant["class"], "Arcanist")
+        self.assertEqual(combatant["max_hp"], 90)
+        self.assertEqual(combatant["max_magicka"], 100)
+
+    def test_class_skills_apply_their_costs_and_effects(self):
+        cases = (
+            ("Warden", "Shield Slam", "stamina", 30, 30),
+            ("Arcanist", "Frost Lance", "magicka", 24, 30),
+            ("Duelist", "Poison Strike", "stamina", 24, 30),
+        )
+        for class_name, skill, resource, cost, damage in cases:
+            with self.subTest(class_name=class_name):
+                engine = self.make_game(2)
+                engine.player_slots["p0"]["class"] = class_name
+                engine._rebuild_lobby_combatants()
+                ok, message = engine.start_game("ffa")
+                self.assertTrue(ok, message)
+
+                actor = next(
+                    c for c in engine.state["combatants"] if c["id"] == "p0"
+                )
+                target = next(
+                    c for c in engine.state["combatants"] if c["id"] != "p0"
+                )
+                engine.state["turn_index"] = engine.state["combatants"].index(actor)
+                target["blocking"] = class_name == "Warden"
+                initial_hp = target["hp"]
+                initial_resource = actor[resource]
+
+                with patch.object(arena.random, "randint", return_value=damage):
+                    ok, message = engine.perform_action(
+                        actor["id"], "skill", target_id=target["id"],
+                        skill_name=skill,
+                    )
+
+                self.assertTrue(ok, message)
+                regen = 6 if resource == "magicka" and engine.state["round"] > 1 else 0
+                self.assertEqual(actor[resource], initial_resource - cost + regen)
+                expected_damage = damage + 6 if class_name == "Duelist" else damage
+                self.assertEqual(target["hp"], initial_hp - expected_damage)
+                if class_name == "Warden":
+                    self.assertFalse(target["blocking"])
+
+    def test_ranger_volley_hits_every_living_opponent(self):
+        engine = self.make_game(3)
+        engine.player_slots["p0"]["class"] = "Ranger"
+        engine._rebuild_lobby_combatants()
+        ok, message = engine.start_game("ffa")
+        self.assertTrue(ok, message)
+        actor = next(c for c in engine.state["combatants"] if c["id"] == "p0")
+        targets = [c for c in engine.state["combatants"] if c["id"] != "p0"]
+        engine.state["turn_index"] = engine.state["combatants"].index(actor)
+        initial_hp = [c["hp"] for c in targets]
+
+        with patch.object(arena.random, "randint", return_value=15):
+            ok, message = engine.perform_action(
+                actor["id"], "skill", skill_name="Volley",
+                target_id=targets[0]["id"],
+            )
+
+        self.assertTrue(ok, message)
+        self.assertEqual([c["hp"] for c in targets], [hp - 15 for hp in initial_hp])
+        self.assertEqual(actor["stamina"], 80 - 28)
+
+    def test_attacks_reject_an_explicit_ally_target(self):
+        engine = self.start_game()
+        actor = engine.current_actor()
+        initial_stamina = actor["stamina"]
+
+        ok, message = engine._apply_action(
+            actor, "attack", target_id=actor["id"]
+        )
+
+        self.assertFalse(ok)
+        self.assertIn("valid opponent", message)
+        self.assertEqual(actor["stamina"], initial_stamina)
+
 
 if __name__ == "__main__":
     unittest.main()
